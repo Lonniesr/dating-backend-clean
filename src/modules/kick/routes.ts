@@ -188,6 +188,12 @@ router.get("/callback", async (req: Request, res: Response) => {
     const state = req.query.state;
     const cookie = req.cookies?.lynq_kick_oauth;
 
+console.log("Kick callback check", {
+  hasCode: typeof code === "string",
+  hasState: typeof state === "string",
+  hasCookie: typeof cookie === "string",
+});
+
     res.clearCookie("lynq_kick_oauth", cookieOptions);
 
     if (

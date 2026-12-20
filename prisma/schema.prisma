@@ -40,19 +40,19 @@ model User {
   banReason            String?
   bannedAt             DateTime?
   bannedBy             String?
-  banExpiresAt          DateTime?
-  lastActiveAt          DateTime?
-  passwordResetTokens   PasswordResetToken[]
-  adminFlags            Json?
-  adminNotes            String?
-  shadowBanned          Boolean  @default(false)
-  superLikesRemaining   Int      @default(3)
-  superLikesResetAt     DateTime?
-  eloScore              Int      @default(1000)
-  pushToken             String?
+  banExpiresAt         DateTime?
+  lastActiveAt         DateTime?
+  passwordResetTokens  PasswordResetToken[]
+  adminFlags           Json?
+  adminNotes           String?
+  shadowBanned         Boolean  @default(false)
+  superLikesRemaining  Int      @default(3)
+  superLikesResetAt    DateTime?
+  eloScore             Int      @default(1000)
+  pushToken            String?
 
   // Ghost Mode and person-specific profile visibility
-  ghostMode             Boolean             @default(false)
+  ghostMode             Boolean              @default(false)
   ghostAccessGiven      GhostProfileAccess[] @relation("GhostProfileOwner")
   ghostAccessReceived   GhostProfileAccess[] @relation("GhostProfileViewer")
 
@@ -61,8 +61,8 @@ model User {
   conversationsB        Conversation[] @relation("UserBConversations")
   invitesSent           Invite[] @relation("Invite_invitedByIdToUser")
   invitesUsed           Invite[] @relation("Invite_usedByIdToUser")
-  matchesAsUserA        Match[]  @relation("Match_userA")
-  matchesAsUserB        Match[]  @relation("Match_userB")
+  matchesAsUserA        Match[] @relation("Match_userA")
+  matchesAsUserB        Match[] @relation("Match_userB")
   sentMessages          Message[] @relation("SentMessages")
   receivedMessages      Message[] @relation("ReceivedMessages")
   swipesGiven           Swipe[] @relation("Swipe_swiperIdToUser")
@@ -74,6 +74,16 @@ model User {
   feedbacks             Feedback[]
   blockedUsers          Block[] @relation("Blocker")
   blockedByUsers        Block[] @relation("Blocked")
+
+  // Kick Live integration
+  kickUserId           String?   @unique
+  kickChannelSlug      String?
+  kickAccessToken      String?
+  kickRefreshToken     String?
+  kickTokenExpiresAt   DateTime?
+  kickIsLive           Boolean   @default(false)
+  kickStreamTitle      String?
+  kickStreamStartedAt  DateTime?
 
   @@index([latitude, longitude])
 }

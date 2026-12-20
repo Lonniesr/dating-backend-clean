@@ -17,6 +17,10 @@ interface KickConnectionState {
   state: string;
   verifier: string;
   expiresAt: number;
+  browserHash: string;
+  returnUrl: string;
+  cookieHash?: string;
+  code?: string;
 }
 
 interface KickTokenResponse {
@@ -41,11 +45,29 @@ interface KickChannelResponse {
 const cookieOptions = {
   httpOnly: true,
   secure: env.NODE_ENV === "production",
-  sameSite: env.NODE_ENV === "production"
-    ? "none" as const
-    : "lax" as const,
+  sameSite: "lax" as const,
   path: "/api/kick/callback",
 };
+
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const validSecret = (value: unknown): value is string =>
+  typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value);
+
+async function consume(key: string) {
+  try {
+    return await prisma.kickOAuthState.delete({ where: { stateHash: hash(key) } });
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "P2025") return null;
+    throw error;
+  }
+}
+
+async function store(key: string, data: KickConnectionState) {
+  await prisma.kickOAuthState.create({ data: {
+    stateHash: hash(key), encryptedData: encrypt(JSON.stringify(data)),
+    expiresAt: new Date(data.expiresAt),
+  } });
+}
 
 function encryptionKey(): Buffer {
   const key = process.env.KICK_TOKEN_ENCRYPTION_KEY;
@@ -132,100 +154,102 @@ router.post("/connect", requireUser, async (req: Request, res: Response) => {
       });
     }
 
-    const { clientId, redirectUri } = kickConfig();
-
-    const state = randomBytes(32).toString("base64url");
-    const verifier = randomBytes(32).toString("base64url");
-
-    const challenge = createHash("sha256")
-      .update(verifier)
-      .digest("base64url");
-
-    const connectionState: KickConnectionState = {
-      userId,
-      state,
-      verifier,
+    const { redirectUri } = kickConfig();
+    const { browserSecret, returnUrl } = req.body ?? {};
+    if (!validSecret(browserSecret) || typeof returnUrl !== "string" || !env.FRONTEND_URL) {
+      return res.status(400).json({ error: "Invalid connection request." });
+    }
+    const destination = new URL(returnUrl);
+    if (destination.origin !== new URL(env.FRONTEND_URL).origin) {
+      return res.status(400).json({ error: "Invalid return URL." });
+    }
+    destination.search = "";
+    destination.hash = "";
+    const ticket = randomBytes(32).toString("base64url");
+    const connection: KickConnectionState = {
+      userId, state: randomBytes(32).toString("base64url"),
+      verifier: randomBytes(32).toString("base64url"),
       expiresAt: Date.now() + 10 * 60 * 1000,
+      browserHash: hash(browserSecret), returnUrl: destination.toString(),
     };
-
-    res.cookie(
-      "lynq_kick_oauth",
-      encrypt(JSON.stringify(connectionState)),
-      {
-        ...cookieOptions,
-        maxAge: 10 * 60 * 1000,
-      }
-    );
-
-    const authorizationUrl = new URL(
-      "https://id.kick.com/oauth/authorize"
-    );
-
-    authorizationUrl.search = new URLSearchParams({
-      response_type: "code",
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      scope: "user:read channel:read events:subscribe",
-      state,
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-    }).toString();
-
-    return res.json({
-      authorizationUrl: authorizationUrl.toString(),
-    });
+    await prisma.kickOAuthState.deleteMany({ where: { expiresAt: { lte: new Date() } } });
+    await store("start:" + ticket, connection);
+    const start = new URL("/api/kick/start", redirectUri);
+    start.searchParams.set("ticket", ticket);
+    res.set("Cache-Control", "no-store");
+    return res.json({ authorizationUrl: start.toString() });
   } catch {
-    return res.status(500).json({
-      error: "Unable to start the Kick connection.",
-    });
+    return res.status(500).json({ error: "Unable to start the Kick connection." });
   }
 });
 
-/* Kick OAuth callback */
-router.get("/callback", async (req: Request, res: Response) => {
+router.get("/start", async (req: Request, res: Response) => {
   try {
-    const code = req.query.code;
-    const state = req.query.state;
-    const cookie = req.cookies?.lynq_kick_oauth;
-
-console.log("Kick callback check", {
-  hasCode: typeof code === "string",
-  hasState: typeof state === "string",
-  hasCookie: typeof cookie === "string",
+    res.set("Cache-Control", "no-store");
+    res.set("Referrer-Policy", "no-referrer");
+    const ticket = req.query.ticket;
+    if (!validSecret(ticket)) return res.sendStatus(400);
+    const record = await consume("start:" + ticket);
+    if (!record || record.expiresAt.getTime() <= Date.now()) return res.sendStatus(400);
+    const connection = JSON.parse(decrypt(record.encryptedData)) as KickConnectionState;
+    if (!(await canConnect(connection.userId))) return res.sendStatus(403);
+    const browserCookie = randomBytes(32).toString("base64url");
+    connection.cookieHash = hash(browserCookie);
+    await store("callback:" + connection.state, connection);
+    const { clientId, redirectUri } = kickConfig();
+    const authorizationUrl = new URL("https://id.kick.com/oauth/authorize");
+    authorizationUrl.search = new URLSearchParams({
+      response_type: "code", client_id: clientId, redirect_uri: redirectUri,
+      scope: "user:read channel:read events:subscribe", state: connection.state,
+      code_challenge: createHash("sha256").update(connection.verifier).digest("base64url"),
+      code_challenge_method: "S256",
+    }).toString();
+    res.cookie("lynq_kick_oauth", browserCookie, { ...cookieOptions, maxAge: 10 * 60 * 1000 });
+    return res.redirect(303, authorizationUrl.toString());
+  } catch {
+    return res.status(500).json({ error: "Unable to start Kick authorization." });
+  }
 });
 
+router.get("/callback", async (req: Request, res: Response) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    res.set("Referrer-Policy", "no-referrer");
+    const { code, state } = req.query;
+    const cookie = req.cookies?.lynq_kick_oauth;
+    if (typeof code !== "string" || !code || !validSecret(state) || !validSecret(cookie)) {
+      return res.status(400).json({ error: "Kick connection was canceled or expired." });
+    }
+    const key = "callback:" + state;
+    const pending = await prisma.kickOAuthState.findUnique({ where: { stateHash: hash(key) } });
+    if (!pending || pending.expiresAt.getTime() <= Date.now()) return res.sendStatus(400);
+    const connection = JSON.parse(decrypt(pending.encryptedData)) as KickConnectionState;
+    if (connection.state !== state || connection.cookieHash !== hash(cookie)) return res.sendStatus(400);
+    if (!(await consume(key))) return res.sendStatus(400);
     res.clearCookie("lynq_kick_oauth", cookieOptions);
+    connection.code = code;
+    await store("finish:" + state, connection);
+    const destination = new URL(connection.returnUrl);
+    destination.searchParams.set("kickState", state);
+    return res.redirect(303, destination.toString());
+  } catch {
+    return res.status(500).json({ error: "Unable to complete Kick authorization." });
+  }
+});
 
-    if (
-      typeof code !== "string" ||
-      typeof state !== "string" ||
-      typeof cookie !== "string"
-    ) {
-      return res.status(400).json({
-        error: "Kick connection was canceled or expired.",
-      });
+router.post("/finish", requireUser, async (req: Request, res: Response) => {
+  try {
+    const { state, browserSecret } = req.body ?? {};
+    if (!validSecret(state) || !validSecret(browserSecret)) return res.sendStatus(400);
+    const key = "finish:" + state;
+    const pending = await prisma.kickOAuthState.findUnique({ where: { stateHash: hash(key) } });
+    if (!pending || pending.expiresAt.getTime() <= Date.now()) return res.sendStatus(400);
+    const connection = JSON.parse(decrypt(pending.encryptedData)) as KickConnectionState;
+    if (connection.userId !== req.user?.id || connection.browserHash !== hash(browserSecret) || connection.state !== state || !connection.code || !(await canConnect(connection.userId))) {
+      return res.sendStatus(403);
     }
-
-    const connection = JSON.parse(
-      decrypt(cookie)
-    ) as KickConnectionState;
-
-    if (
-      !connection.userId ||
-      !connection.verifier ||
-      connection.state !== state ||
-      connection.expiresAt <= Date.now()
-    ) {
-      return res.status(400).json({
-        error: "Invalid or expired Kick connection.",
-      });
-    }
-
-    if (!(await canConnect(connection.userId))) {
-      return res.status(403).json({
-        error: "A verified LynQ account is required.",
-      });
-    }
+    if (!(await consume(key))) return res.sendStatus(400);
+    const code = connection.code;
 
     const { clientId, clientSecret, redirectUri } = kickConfig();
 
@@ -355,14 +379,6 @@ if (
     error: "Kick live notification subscription failed.",
   });
 }
-
-    const frontendUrl = env.FRONTEND_URL;
-
-    if (frontendUrl) {
-      const returnUrl = new URL(frontendUrl);
-      returnUrl.searchParams.set("kick", "connected");
-      return res.redirect(returnUrl.toString());
-    }
 
     return res.json({
       message: "Kick account connected successfully.",

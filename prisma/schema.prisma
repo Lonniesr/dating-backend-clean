@@ -318,3 +318,12 @@ model PasswordResetToken {
   @@index([userId])
   @@index([expiresAt])
 }  
+
+model KickOAuthState {
+  stateHash     String   @id
+  encryptedData String
+  expiresAt     DateTime
+  createdAt     DateTime @default(now())
+
+  @@index([expiresAt])
+}

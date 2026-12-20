@@ -2,6 +2,7 @@ import { Router } from "express";
 import { requireUser } from "../middleware/requireUser";
 import { updateLastActive } from "../middleware/updateLastActive";
 import adminShadowBanRoutes from "../modules/admin/routes/admin.shadowBan";
+import kickRoutes from "../modules/kick/routes";
 
 /* =========================
    USER ROUTES
@@ -22,7 +23,6 @@ import userRoutes from "../modules/user/routes";
 import profileRoutes from "../modules/user/routes/profile";
 import publicInviteRoutes from "../modules/user/routes/public/invite";
 import inviteRoutes from "../modules/invite/routes";
-
 import profileCompletionRoutes from "../modules/user/routes/profileCompletion";
 import matchCountRoutes from "../modules/user/routes/matchCount";
 import statsRoutes from "../modules/user/routes/stats";
@@ -110,6 +110,12 @@ router.use("/invite", publicInviteRoutes);
 router.use("/activity", activityRoutes);
 
 /* =========================
+   KICK LIVE INTEGRATION
+========================= */
+
+router.use("/kick", kickRoutes);
+
+/* =========================
    AUTH PROTECTION
 ========================= */
 
@@ -121,9 +127,7 @@ router.use(updateLastActive);
 ========================= */
 
 router.use("/onboarding", onboardingRoutes);
-
 router.use("/user", userRoutes);
-
 router.use("/profile", profileRoutes);
 
 /* 🔥 NEW: UPDATE USER (password + profile) */
@@ -132,11 +136,11 @@ router.use("/users", updateMeRoutes);
 /* ✅ NEW ROUTES REGISTERED */
 router.use("/block", blockRoutes);
 router.use("/report", reportRoutes);
-
 router.use("/user/photos", photosRouter);
 
 /* 🔥 NEW: PRIVATE PHOTO REQUESTS (MOUNTED HERE) */
 router.use("/photo-access", photoRequestsRoutes);
+
 router.use("/user/profile-completion", profileCompletionRoutes);
 router.use("/user/match-count", matchCountRoutes);
 router.use("/user/swipe-stats", statsRoutes);

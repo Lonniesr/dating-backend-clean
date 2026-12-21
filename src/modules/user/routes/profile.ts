@@ -105,6 +105,30 @@ router.get("/:id", requireUser, async (req: AuthRequest, res: Response) => {
       return res.status(404).json({ error: "Profile not found" });
     }
 
+// BLOCKED USER PROTECTION
+if (viewerId !== user.id) {
+  const blocked = await prisma.block.findFirst({
+    where: {
+      OR: [
+        {
+          blockerId: viewerId,
+          blockedId: user.id,
+        },
+        {
+          blockerId: user.id,
+          blockedId: viewerId,
+        },
+      ],
+    },
+  });
+
+  if (blocked || user.banned || user.shadowBanned) {
+    return res.status(404).json({
+      error: "Profile not found",
+    });
+  }
+}
+
     if (user.ghostMode && viewerId !== user.id) {
       const [accessGrant, existingMatch, existingConversation] =
         await Promise.all([
@@ -161,6 +185,16 @@ router.get("/:id", requireUser, async (req: AuthRequest, res: Response) => {
 
     const approvedSet = new Set(approved.map((a: any) => a.photoId));
 
+    // KICK LIVE ELIGIBILITY
+const kickLive = Boolean(
+  user.verified &&
+  !user.banned &&
+  !user.shadowBanned &&
+  user.kickUserId &&
+  user.kickChannelSlug &&
+  user.kickIsLive
+);
+
     const processedPhotos = photos.map((p) => ({
       id: p.id,
       url: p.url,
@@ -186,6 +220,17 @@ router.get("/:id", requireUser, async (req: AuthRequest, res: Response) => {
 
       // 🔥 ONLINE STATUS
       lastActiveAt: user.lastActiveAt,
+      // KICK LIVE STATUS
+kickIsLive: kickLive,
+kickChannelSlug: kickLive
+  ? user.kickChannelSlug
+  : null,
+kickStreamTitle: kickLive
+  ? user.kickStreamTitle
+  : null,
+kickStreamStartedAt: kickLive
+  ? user.kickStreamStartedAt
+  : null,
     });
   } catch (err) {
     console.error("PROFILE BY ID ERROR:", err);

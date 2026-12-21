@@ -976,4 +976,112 @@ router.get(
   }
 );
 
+/* =========================
+   DISCOVER KICK LIVE STATUS
+========================= */
+
+router.get(
+  "/live-status/:id",
+  requireUser,
+  async (req: Request & { user?: any }, res: Response) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+
+      const viewerId = req.user?.id;
+      const profileId = req.params.id as string;
+
+      if (!viewerId) {
+        return res.sendStatus(401);
+      }
+
+      if (!profileId || profileId === viewerId) {
+        return res.json({ kickIsLive: false });
+      }
+
+      const blocked = await prisma.block.findFirst({
+        where: {
+          OR: [
+            {
+              blockerId: viewerId,
+              blockedId: profileId,
+            },
+            {
+              blockerId: profileId,
+              blockedId: viewerId,
+            },
+          ],
+        },
+        select: {
+          blockerId: true,
+        },
+      });
+
+      if (blocked) {
+        return res.json({ kickIsLive: false });
+      }
+
+      const user = await prisma.user.findFirst({
+        where: {
+          id: profileId,
+          role: {
+            in: ["user", "ambassador"],
+          },
+          onboardingComplete: true,
+          verified: true,
+          banned: false,
+          shadowBanned: false,
+          kickIsLive: true,
+          kickUserId: {
+            not: null,
+          },
+          kickChannelSlug: {
+            not: null,
+          },
+          OR: [
+            {
+              ghostMode: false,
+            },
+            {
+              ghostAccessGiven: {
+                some: {
+                  viewerId,
+                },
+              },
+            },
+            {
+              conversationsA: {
+                some: {
+                  userBId: viewerId,
+                },
+              },
+            },
+            {
+              conversationsB: {
+                some: {
+                  userAId: viewerId,
+                },
+              },
+            },
+          ],
+        },
+        select: {
+          id: true,
+          kickChannelSlug: true,
+        },
+      });
+
+      return res.json({
+        kickIsLive: Boolean(user?.kickChannelSlug),
+      });
+
+    } catch (err) {
+      console.error("DISCOVER LIVE STATUS ERROR:", err);
+
+      return res.status(500).json({
+        message: "Failed to load live status",
+      });
+    }
+  }
+);
+
 export default router;

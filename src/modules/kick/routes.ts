@@ -130,6 +130,89 @@ function kickConfig() {
   return { clientId, clientSecret, redirectUri };
 }
 
+/* =========================
+   REFRESH KICK ACCESS TOKEN
+========================= */
+
+async function refreshKickAccessToken(
+  userId: string
+): Promise<string> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      kickAccessToken: true,
+      kickRefreshToken: true,
+      kickTokenExpiresAt: true,
+    },
+  });
+
+  if (!user?.kickAccessToken || !user.kickRefreshToken) {
+    throw new Error("Kick account is not connected.");
+  }
+
+  // Reuse the existing token if it is still valid.
+  if (
+    user.kickTokenExpiresAt &&
+    user.kickTokenExpiresAt.getTime() > Date.now() + 60000
+  ) {
+    return decrypt(user.kickAccessToken);
+  }
+
+  const { clientId, clientSecret } = kickConfig();
+
+  const response = await fetch(
+    "https://id.kick.com/oauth/token",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: clientId,
+        client_secret: clientSecret,
+        refresh_token: decrypt(user.kickRefreshToken),
+      }),
+      signal: AbortSignal.timeout(15000),
+    }
+  );
+
+  if (!response.ok) {
+    console.warn("[Kick refresh] Token refresh failed", {
+      status: response.status,
+    });
+
+    throw new Error("Unable to refresh Kick credentials.");
+  }
+
+  const tokens = await response.json() as KickTokenResponse;
+
+  if (
+    !tokens.access_token ||
+    !Number.isFinite(tokens.expires_in) ||
+    tokens.expires_in <= 0
+  ) {
+    throw new Error("Kick returned invalid credentials.");
+  }
+
+  await prisma.user.update({
+    where: { id: userId },
+    data: {
+      kickAccessToken: encrypt(tokens.access_token),
+      kickRefreshToken: tokens.refresh_token
+        ? encrypt(tokens.refresh_token)
+        : user.kickRefreshToken,
+      kickTokenExpiresAt: new Date(
+        Date.now() + tokens.expires_in * 1000
+      ),
+    },
+  });
+
+  console.info("[Kick refresh] Credentials refreshed");
+
+  return tokens.access_token;
+}
+
 async function canConnect(userId: string): Promise<boolean> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
@@ -142,6 +225,72 @@ async function canConnect(userId: string): Promise<boolean> {
 
   return Boolean(user?.verified && !user.banned && !user.shadowBanned);
 }
+
+/* =========================
+   KICK ACCOUNT STATUS
+========================= */
+
+router.get("/status", requireUser, async (req: Request, res: Response) => {
+  try {
+    const userId = req.user?.id;
+
+    if (!userId) {
+      return res.sendStatus(401);
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        verified: true,
+        banned: true,
+        shadowBanned: true,
+        kickUserId: true,
+        kickChannelSlug: true,
+        kickIsLive: true,
+        kickStreamTitle: true,
+        kickStreamStartedAt: true,
+      },
+    });
+
+    if (!user) {
+      return res.sendStatus(404);
+    }
+
+    const connected = Boolean(
+      user.kickUserId && user.kickChannelSlug
+    );
+
+    const eligible =
+      user.verified &&
+      !user.banned &&
+      !user.shadowBanned;
+
+    res.set("Cache-Control", "no-store");
+
+    return res.json({
+      connected,
+      eligible,
+      channelSlug: connected
+        ? user.kickChannelSlug
+        : null,
+      isLive: connected && eligible && user.kickIsLive,
+      streamTitle:
+        connected && eligible && user.kickIsLive
+          ? user.kickStreamTitle
+          : null,
+      streamStartedAt:
+        connected && eligible && user.kickIsLive
+          ? user.kickStreamStartedAt
+          : null,
+    });
+  } catch {
+    console.error("[Kick status] Unable to retrieve status");
+
+    return res.status(500).json({
+      error: "Unable to retrieve Kick account status.",
+    });
+  }
+});
 
 /* Connect a verified LynQ member to Kick */
 router.post("/connect", requireUser, async (req: Request, res: Response) => {
@@ -377,16 +526,26 @@ const subscriptionResult = await subscriptionResponse.json() as {
   data?: { subscription_id?: string; error?: string }[];
 };
 
-if (
-  !subscriptionResult.data?.some(
-    (item) => item.subscription_id && !item.error
-  )
-) {
+const subscription = subscriptionResult.data?.find(
+  (item) => item.subscription_id && !item.error
+);
+
+if (!subscription?.subscription_id) {
   console.warn("[Kick finish] No successful event subscription in response");
+
   return res.status(502).json({
     error: "Kick live notification subscription failed.",
   });
 }
+
+await prisma.user.update({
+  where: { id: connection.userId },
+  data: {
+    kickSubscriptionId: subscription.subscription_id,
+  },
+});
+
+console.info("[Kick finish] Event subscription saved");
 
     console.info("[Kick finish] Connection completed");
     return res.json({

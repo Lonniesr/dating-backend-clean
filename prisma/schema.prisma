@@ -80,6 +80,7 @@ model User {
   kickChannelSlug      String?
   kickAccessToken      String?
   kickRefreshToken     String?
+  kickSubscriptionId String?
   kickTokenExpiresAt   DateTime?
   kickIsLive           Boolean   @default(false)
   kickStreamTitle      String?

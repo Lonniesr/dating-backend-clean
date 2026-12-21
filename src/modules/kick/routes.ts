@@ -270,11 +270,13 @@ router.post("/finish", requireUser, async (req: Request, res: Response) => {
     });
 
     if (!tokenResponse.ok) {
+      console.warn("[Kick finish] Token exchange failed", { status: tokenResponse.status });
       return res.status(502).json({
         error: "Kick could not complete authorization.",
       });
     }
 
+    console.info("[Kick finish] Token exchange succeeded");
     const tokens = await tokenResponse.json() as KickTokenResponse;
 
     if (
@@ -283,6 +285,7 @@ router.post("/finish", requireUser, async (req: Request, res: Response) => {
       !Number.isFinite(tokens.expires_in) ||
       tokens.expires_in <= 0
     ) {
+      console.warn("[Kick finish] Invalid token response fields");
       return res.status(502).json({
         error: "Kick returned invalid credentials.",
       });
@@ -304,11 +307,13 @@ router.post("/finish", requireUser, async (req: Request, res: Response) => {
     ]);
 
     if (!userResponse.ok || !channelResponse.ok) {
+      console.warn("[Kick finish] User/channel lookup failed", { userStatus: userResponse.status, channelStatus: channelResponse.status });
       return res.status(502).json({
         error: "Unable to retrieve your Kick channel.",
       });
     }
 
+    console.info("[Kick finish] User/channel lookup succeeded");
     const users = await userResponse.json() as KickUserResponse;
     const channels = await channelResponse.json() as KickChannelResponse;
 
@@ -339,6 +344,7 @@ router.post("/finish", requireUser, async (req: Request, res: Response) => {
       },
     });
 
+console.info("[Kick finish] Account saved; requesting event subscription");
 const subscriptionResponse = await fetch(
   "https://api.kick.com/public/v1/events/subscriptions",
   {
@@ -361,6 +367,7 @@ const subscriptionResponse = await fetch(
 );
 
 if (!subscriptionResponse.ok) {
+  console.warn("[Kick finish] Event subscription failed", { status: subscriptionResponse.status });
   return res.status(502).json({
     error: "Kick live notifications could not be subscribed.",
   });
@@ -375,15 +382,18 @@ if (
     (item) => item.subscription_id && !item.error
   )
 ) {
+  console.warn("[Kick finish] No successful event subscription in response");
   return res.status(502).json({
     error: "Kick live notification subscription failed.",
   });
 }
 
+    console.info("[Kick finish] Connection completed");
     return res.json({
       message: "Kick account connected successfully.",
     });
   } catch (error) {
+    console.error("[Kick finish] Unexpected exception", { name: error instanceof Error ? error.name : "Unknown" });
     if (
       typeof error === "object" &&
       error !== null &&

@@ -213,6 +213,138 @@ async function refreshKickAccessToken(
   return tokens.access_token;
 }
 
+/* =========================
+   REVOKE KICK TOKEN
+========================= */
+
+async function revokeKickToken(
+  token: string,
+  tokenType: "access_token" | "refresh_token"
+): Promise<void> {
+  const { clientId, clientSecret } = kickConfig();
+
+  const credentials = Buffer.from(
+    `${clientId}:${clientSecret}`
+  ).toString("base64");
+
+  const response = await fetch(
+    "https://id.kick.com/oauth/revoke",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${credentials}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        token,
+        token_type_hint: tokenType,
+      }),
+      signal: AbortSignal.timeout(15000),
+    }
+  );
+
+  if (!response.ok) {
+    console.warn("[Kick revoke] Token revocation failed", {
+      status: response.status,
+      tokenType,
+    });
+
+    throw new Error("Unable to revoke Kick credentials.");
+  }
+
+  console.info("[Kick revoke] Token revoked", {
+    tokenType,
+  });
+}
+
+/* =========================
+   REMOVE KICK SUBSCRIPTIONS
+========================= */
+
+async function removeKickSubscriptions(
+  accessToken: string,
+  kickUserId: string
+): Promise<void> {
+  const url = new URL(
+    "https://api.kick.com/public/v1/events/subscriptions"
+  );
+
+  url.searchParams.set(
+    "broadcaster_user_id",
+    kickUserId
+  );
+
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+  };
+
+  const response = await fetch(url.toString(), {
+    method: "GET",
+    headers,
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!response.ok) {
+    console.warn("[Kick disconnect] Subscription lookup failed", {
+      status: response.status,
+    });
+
+    throw new Error("Unable to retrieve Kick subscriptions.");
+  }
+
+  const result = await response.json() as {
+    data?: {
+      id: string;
+      broadcaster_user_id: number;
+      event: string;
+    }[];
+  };
+
+  if (!Array.isArray(result.data)) {
+    throw new Error("Invalid Kick subscription response.");
+  }
+
+  const subscriptions = result.data.filter(
+    (item) =>
+      String(item.broadcaster_user_id) === kickUserId &&
+      item.event === "livestream.status.updated" &&
+      typeof item.id === "string" &&
+      item.id.length > 0
+  );
+
+  if (subscriptions.length === 0) {
+    console.info("[Kick disconnect] No live subscriptions found");
+    return;
+  }
+
+  for (const subscription of subscriptions) {
+    const deleteUrl = new URL(
+      "https://api.kick.com/public/v1/events/subscriptions"
+    );
+
+    deleteUrl.searchParams.set("id", subscription.id);
+
+    const deleteResponse = await fetch(
+      deleteUrl.toString(),
+      {
+        method: "DELETE",
+        headers,
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+
+    if (!deleteResponse.ok) {
+      console.warn("[Kick disconnect] Subscription removal failed", {
+        status: deleteResponse.status,
+      });
+
+      throw new Error("Unable to remove Kick subscription.");
+    }
+  }
+
+  console.info("[Kick disconnect] Live subscriptions removed");
+}
+
 async function canConnect(userId: string): Promise<boolean> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
@@ -288,6 +420,150 @@ router.get("/status", requireUser, async (req: Request, res: Response) => {
 
     return res.status(500).json({
       error: "Unable to retrieve Kick account status.",
+    });
+  }
+});
+
+/* =========================
+   DISCONNECT KICK ACCOUNT
+========================= */
+
+router.post("/disconnect", requireUser, async (req: Request, res: Response) => {
+  try {
+    const userId = req.user?.id;
+
+    if (!userId) {
+      return res.sendStatus(401);
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        kickUserId: true,
+        kickAccessToken: true,
+        kickRefreshToken: true,
+      },
+    });
+
+    if (!user) {
+      return res.sendStatus(404);
+    }
+
+    let cleanupIncomplete = false;
+
+    if (user.kickUserId) {
+      try {
+        const accessToken = await refreshKickAccessToken(userId);
+
+        await removeKickSubscriptions(
+          accessToken,
+          user.kickUserId
+        );
+      } catch {
+        cleanupIncomplete = true;
+
+        console.warn(
+          "[Kick disconnect] Unable to remove remote subscriptions"
+        );
+      }
+    }
+
+    // Retrieve the latest credentials after any token refresh.
+    const credentials = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        kickUserId: true,
+        kickAccessToken: true,
+        kickRefreshToken: true,
+      },
+    });
+
+    if (!credentials) {
+      return res.sendStatus(404);
+    }
+
+    if (credentials.kickUserId !== user.kickUserId) {
+      return res.status(409).json({
+        error: "Kick connection changed. Please try again.",
+      });
+    }
+
+    // Attempt refresh token revocation independently.
+    if (credentials.kickRefreshToken) {
+      try {
+        await revokeKickToken(
+          decrypt(credentials.kickRefreshToken),
+          "refresh_token"
+        );
+      } catch {
+        cleanupIncomplete = true;
+
+        console.warn(
+          "[Kick disconnect] Refresh token revocation failed"
+        );
+      }
+    }
+
+    // Attempt access token revocation independently.
+    if (credentials.kickAccessToken) {
+      try {
+        await revokeKickToken(
+          decrypt(credentials.kickAccessToken),
+          "access_token"
+        );
+      } catch {
+        cleanupIncomplete = true;
+
+        console.warn(
+          "[Kick disconnect] Access token revocation failed"
+        );
+      }
+    }
+
+    // Clear the local connection even if Kick cleanup fails.
+    const result = await prisma.user.updateMany({
+      where: {
+        id: userId,
+        kickUserId: credentials.kickUserId,
+        kickAccessToken: credentials.kickAccessToken,
+        kickRefreshToken: credentials.kickRefreshToken,
+      },
+      data: {
+        kickUserId: null,
+        kickChannelSlug: null,
+        kickAccessToken: null,
+        kickRefreshToken: null,
+        kickTokenExpiresAt: null,
+        kickSubscriptionId: null,
+        kickIsLive: false,
+        kickStreamTitle: null,
+        kickStreamStartedAt: null,
+      },
+    });
+
+    if (result.count === 0) {
+      return res.status(409).json({
+        error: "Kick connection changed. Please try again.",
+      });
+    }
+
+    console.info("[Kick disconnect] Account disconnected", {
+      cleanupIncomplete,
+    });
+
+    return res.json({
+      connected: false,
+      cleanupIncomplete,
+      message: cleanupIncomplete
+        ? "Disconnected from LynQ. Please review LynQ's authorization in your Kick account settings."
+        : "Kick account disconnected successfully.",
+    });
+
+  } catch {
+    console.error("[Kick disconnect] Unable to disconnect account");
+
+    return res.status(500).json({
+      error: "Unable to disconnect Kick. Please try again.",
     });
   }
 });

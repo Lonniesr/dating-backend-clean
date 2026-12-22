@@ -284,17 +284,63 @@ router.get(
                   .filter((id: unknown): id is string => typeof id === "string")
               : [];
 
-            const hiddenGhostIds = await getHiddenGhostProfileIds(
-              cachedProfileIds,
-              userId
-            );
+           
+const [hiddenGhostIds, blockedProfiles, eligibleProfiles] =
+  await Promise.all([
+    getHiddenGhostProfileIds(
+      cachedProfileIds,
+      userId
+    ),
 
-            if (hiddenGhostIds.size === 0) {
-              return res.json(cachedResponse);
-            }
+    prisma.block.findMany({
+      where: {
+        OR: [
+          {
+            blockerId: userId,
+            blockedId: { in: cachedProfileIds },
+          },
+          {
+            blockedId: userId,
+            blockerId: { in: cachedProfileIds },
+          },
+        ],
+      },
+      select: {
+        id: true,
+      },
+    }),
 
-            // Rebuild the page instead of returning cached ghost profiles
-            // whose visibility has changed since this cache entry was made.
+    prisma.user.findMany({
+      where: {
+        id: { in: cachedProfileIds },
+        banned: false,
+        shadowBanned: false,
+        onboardingComplete: true,
+        role: { in: ["user", "ambassador"] },
+        ...(onlyVerified && {
+          verified: true,
+        }),
+      },
+      select: {
+        id: true,
+      },
+    }),
+  ]);
+
+const cacheIsSafe =
+  hiddenGhostIds.size === 0 &&
+  blockedProfiles.length === 0 &&
+  eligibleProfiles.length === cachedProfileIds.length;
+
+if (cacheIsSafe) {
+  res.setHeader("Cache-Control", "no-store");
+  return res.json(cachedResponse);
+}
+
+// Discard cached results when profile visibility
+// or blocking permissions have changed.
+await redis.del(cacheKey);
+
           }
         } catch (redisError) {
           /*
@@ -428,13 +474,21 @@ router.get(
        * -----------------------------------------
        */
 
-      const excludedIds = Array.from(
-        new Set([
-          ...Array.from(swipedIds),
-          ...Array.from(matchedIds),
-          ...Array.from(blockedIds),
-        ])
-      ).slice(0, 500);
+      
+const interactionExcludedIds = Array.from(
+  new Set([
+    ...Array.from(swipedIds),
+    ...Array.from(matchedIds),
+  ])
+).slice(0, 500);
+
+const excludedIds = Array.from(
+  new Set([
+    ...interactionExcludedIds,
+    ...Array.from(blockedIds),
+  ])
+);
+
 
       /*
        * -----------------------------------------

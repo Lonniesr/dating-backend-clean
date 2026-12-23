@@ -9,10 +9,12 @@ import hpp from "hpp";
 import rateLimit from "express-rate-limit";
 import { Server as SocketIOServer } from "socket.io";
 import cookieParser from "cookie-parser";
+import jwt from "jsonwebtoken";
 
 import apiRoutes from "./routes";
 import { env } from "./config/env";
 import { updateLastActive } from "./middleware/updateLastActive";
+import prisma from "./prisma";
 
 const app = express();
 const server = http.createServer(app);
@@ -103,26 +105,129 @@ export const io = new SocketIOServer(server, {
 /* 🔥 REQUIRED FOR SOCKET ACCESS IN ROUTES */
 app.set("io", io);
 
+
+/* =========================
+   SOCKET AUTHENTICATION
+========================= */
+
+io.use(async (socket, next) => {
+  try {
+    const cookies = socket.handshake.headers.cookie || "";
+
+    const tokenCookie = cookies
+      .split(";")
+      .map((cookie) => cookie.trim())
+      .find((cookie) => cookie.startsWith("token="));
+
+    if (!tokenCookie) {
+      return next(new Error("Unauthorized"));
+    }
+
+    const token = decodeURIComponent(
+      tokenCookie.slice("token=".length)
+    );
+
+    const decoded = jwt.verify(token, env.JWT_SECRET);
+
+    if (typeof decoded === "string") {
+      return next(new Error("Unauthorized"));
+    }
+
+    const userId = decoded.sub || decoded.id;
+
+    if (typeof userId !== "string" || !userId) {
+      return next(new Error("Unauthorized"));
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        tokenVersion: true,
+        banned: true,
+      },
+    });
+
+    if (
+      !user ||
+      user.banned ||
+      decoded.tokenVersion !== user.tokenVersion
+    ) {
+      return next(new Error("Unauthorized"));
+    }
+
+    socket.data.userId = user.id;
+
+    return next();
+  } catch {
+    return next(new Error("Unauthorized"));
+  }
+});
+
+/* =========================
+   SOCKET BLOCK PROTECTION
+========================= */
+
+async function canUsersInteract(
+  userId: string,
+  otherUserId: string
+): Promise<boolean> {
+  if (
+    typeof userId !== "string" ||
+    typeof otherUserId !== "string" ||
+    !userId ||
+    !otherUserId ||
+    userId === otherUserId
+  ) {
+    return false;
+  }
+
+  const blocked = await prisma.block.findFirst({
+    where: {
+      OR: [
+        {
+          blockerId: userId,
+          blockedId: otherUserId,
+        },
+        {
+          blockerId: otherUserId,
+          blockedId: userId,
+        },
+      ],
+    },
+    select: {
+      id: true,
+    },
+  });
+
+  return !blocked;
+}
+
+
 io.on("connection", (socket) => {
   console.log("⚡ Socket connected:", socket.id);
 
- socket.on("chat:join", (userId: string) => {
-  socket.data.userId = userId;
+ 
+socket.on("chat:join", (requestedUserId: string) => {
+  const userId = socket.data.userId;
+
+  if (!userId || requestedUserId !== userId) {
+    console.warn("Unauthorized chat:join attempt");
+    return;
+  }
 
   socket.join(`user:${userId}`);
 
-
-
-  // 🟢 MARK ONLINE
+  // MARK ONLINE
   onlineUsers.add(userId);
 
   console.log("🟢 User ONLINE:", userId);
-}); 
+});
+
 /* =========================
    🔥 CONVERSATION JOIN (CRITICAL FIX)
 ========================= */
-
-socket.on("conversation:join", ({ otherUserId }) => {
+socket.on("conversation:join", async ({ otherUserId }) => {
   try {
     const userId = socket.data.userId; // ✅ THIS IS THE KEY
 
@@ -130,6 +235,14 @@ socket.on("conversation:join", ({ otherUserId }) => {
       console.log("❌ BAD conversation:join payload");
       return;
     }
+
+    if (!(await canUsersInteract(userId, otherUserId))) {
+      socket.emit("conversation:blocked", {
+        otherUserId,
+      });
+      return;
+    }
+
 
     const room = `conversation:${[userId, otherUserId].sort().join(":")}`;
 
@@ -154,12 +267,12 @@ socket.on("conversation:join", ({ otherUserId }) => {
    🔥 TYPING EVENTS
 ========================= */
 
-socket.on("typing:start", ({ to }) => {
+socket.on("typing:start", async ({ to }) => {
   try {
     const fromUserId = socket.data.userId;
 
     if (!fromUserId || !to) return;
-
+    if (!(await canUsersInteract(fromUserId, to))) return;
     const room = `conversation:${[fromUserId, to]
       .sort()
       .join(":")}`;
@@ -173,11 +286,12 @@ socket.on("typing:start", ({ to }) => {
   }
 });
 
-socket.on("typing:stop", ({ to }) => {
-  try {
+socket.on("typing:stop", async ({ to }) => {
+try {
     const fromUserId = socket.data.userId;
 
     if (!fromUserId || !to) return;
+    if (!(await canUsersInteract(fromUserId, to))) return;
 
     const room = `conversation:${[fromUserId, to]
       .sort()
@@ -213,6 +327,34 @@ socket.on(
     }
 
     try {
+
+      const userId = socket.data.userId;
+
+      if (!(await canUsersInteract(userId, otherUserId))) {
+        return;
+      }
+
+      const message = await prisma.message.findFirst({
+        where: {
+          id: messageId,
+          OR: [
+            {
+              senderId: userId,
+              receiverId: otherUserId,
+            },
+            {
+              senderId: otherUserId,
+              receiverId: userId,
+            },
+          ],
+        },
+        select: {
+          id: true,
+        },
+      });
+
+      if (!message) return;
+
       const room = `conversation:${[
         socket.data.userId,
         otherUserId,

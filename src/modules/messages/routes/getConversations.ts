@@ -12,13 +12,49 @@ export default async function getConversations(
       return res.status(401).json({ error: "Unauthorized" });
     }
 
+
+    /* =========================
+       BLOCKED MEMBERS
+    ========================= */
+
+    res.setHeader("Cache-Control", "no-store");
+
+    const blocks = await prisma.block.findMany({
+      where: {
+        OR: [
+          { blockerId: userId },
+          { blockedId: userId },
+        ],
+      },
+      select: {
+        blockerId: true,
+        blockedId: true,
+      },
+    });
+
+    const blockedIds = blocks.map((block) =>
+      block.blockerId === userId
+        ? block.blockedId
+        : block.blockerId
+    );
+
+
+    
+    
     const conversations = await prisma.conversation.findMany({
       where: {
         OR: [
           { userAId: userId },
           { userBId: userId },
         ],
+        userAId: {
+          notIn: blockedIds,
+        },
+        userBId: {
+          notIn: blockedIds,
+        },
       },
+
       include: {
         userA: {
           select: {

@@ -18,33 +18,94 @@ router.get("/", requireUser, getConversations);
 /**
  * Resolve conversation
  */
+
 async function resolveConversation(userId: string, id: string) {
   let conversation = await prisma.conversation.findUnique({
     where: { id },
   });
 
+  if (conversation) {
+    if (
+      conversation.userAId !== userId &&
+      conversation.userBId !== userId
+    ) {
+      throw new Error("CONVERSATION_FORBIDDEN");
+    }
+  }
+
+  const otherUserId = conversation
+    ? conversation.userAId === userId
+      ? conversation.userBId
+      : conversation.userAId
+    : id;
+
+  if (otherUserId === userId) {
+    throw new Error("INVALID_CHAT_TARGET");
+  }
+
+  const blocked = await prisma.block.findFirst({
+    where: {
+      OR: [
+        {
+          blockerId: userId,
+          blockedId: otherUserId,
+        },
+        {
+          blockerId: otherUserId,
+          blockedId: userId,
+        },
+      ],
+    },
+  });
+
+  if (blocked) {
+    throw new Error("USER_BLOCKED");
+  }
+
   if (conversation) return conversation;
+
+  const target = await prisma.user.findUnique({
+    where: { id: otherUserId },
+    select: { id: true },
+  });
+
+  if (!target) {
+    throw new Error("CHAT_TARGET_NOT_FOUND");
+  }
 
   conversation = await prisma.conversation.findFirst({
     where: {
       OR: [
-        { userAId: userId, userBId: id },
-        { userAId: id, userBId: userId },
+        { userAId: userId, userBId: otherUserId },
+        { userAId: otherUserId, userBId: userId },
       ],
     },
   });
 
   if (!conversation) {
-    conversation = await prisma.conversation.create({
-      data: {
-        userAId: userId,
-        userBId: id,
+    const [userAId, userBId] = [
+      userId,
+      otherUserId,
+    ].sort();
+
+    conversation = await prisma.conversation.upsert({
+      where: {
+        userAId_userBId: {
+          userAId,
+          userBId,
+        },
+      },
+      update: {},
+      create: {
+        userAId,
+        userBId,
       },
     });
   }
 
   return conversation;
 }
+
 
 /**
  * GET messages
@@ -110,10 +171,39 @@ router.get("/:id", requireUser, async (req: any, res) => {
       isBlocked,
     });
 
-  } catch (err) {
-    console.error("CHAT FETCH ERROR:", err);
-    res.status(500).json({ message: "Failed to load chat." });
+  
+} catch (err) {
+  const code = err instanceof Error ? err.message : "";
+
+  if (
+    code === "USER_BLOCKED" ||
+    code === "CONVERSATION_FORBIDDEN"
+  ) {
+    return res.status(403).json({
+      code,
+      message: "You cannot access this conversation.",
+    });
   }
+
+  if (code === "INVALID_CHAT_TARGET") {
+    return res.status(400).json({
+      message: "Invalid conversation target.",
+    });
+  }
+
+  if (code === "CHAT_TARGET_NOT_FOUND") {
+    return res.status(404).json({
+      message: "Member not found.",
+    });
+  }
+
+  console.error("CHAT FETCH ERROR:", err);
+
+  return res.status(500).json({
+    message: "Failed to load chat.",
+  });
+}
+
 });
 
 /**
@@ -347,10 +437,39 @@ try {
 
 return res.json(message);
 
-  } catch (err) {
-    console.error("SEND MESSAGE ERROR:", err);
-    res.status(500).json({ message: "Failed to send message." });
+  
+} catch (err) {
+  const code = err instanceof Error ? err.message : "";
+
+  if (
+    code === "USER_BLOCKED" ||
+    code === "CONVERSATION_FORBIDDEN"
+  ) {
+    return res.status(403).json({
+      code,
+      message: "You cannot message this user.",
+    });
   }
+
+  if (code === "INVALID_CHAT_TARGET") {
+    return res.status(400).json({
+      message: "Invalid conversation target.",
+    });
+  }
+
+  if (code === "CHAT_TARGET_NOT_FOUND") {
+    return res.status(404).json({
+      message: "Member not found.",
+    });
+  }
+
+  console.error("SEND MESSAGE ERROR:", err);
+
+  return res.status(500).json({
+    message: "Failed to send message.",
+  });
+}
+
 });
 
 export default router;

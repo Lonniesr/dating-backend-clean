@@ -57,6 +57,7 @@ import settingsRoutes from "../modules/settings/routes";
 import adminDashboardRoutes from "../modules/admin/routes/admin.dashboard";
 import adminInvitesRoutes from "../modules/admin/routes/admin.invites";
 import adminUsersRoutes from "../modules/admin/routes/admin.users";
+import adminReportsRoutes from "../modules/admin/routes/admin.reports";
 import adminSystemRoutes from "../modules/admin/routes/admin.system";
 import adminRolesRoutes from "../modules/admin/routes/admin.roles";
 import adminBansRoutes from "../modules/admin/routes/admin.bans";
@@ -196,7 +197,7 @@ router.use("/admin/swipe", adminSwipeRoutes);
 router.use("/admin/matches", adminMatchesRoutes);
 router.use("/admin/verification", adminVerificationRoutes);
 router.use("/admin/shadow-ban", adminShadowBanRoutes);
-
+router.use("/admin/member-reports", adminReportsRoutes);
 /* 🔥 NEW: ADMIN SEARCH */
 router.use("/admin/search", adminSearchRoutes);
 

@@ -297,16 +297,25 @@ model Block {
   @@index([blockedId])
 }
 
+
 model Report {
-  id          String   @id @default(uuid())
+  id          String    @id @default(uuid())
   reporterId  String
   reportedId  String
   reason      String
   description String?
-  createdAt   DateTime @default(now())
+  status      String    @default("pending")
+  adminNotes  String?
+  reviewedBy  String?
+  reviewedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
   @@index([reporterId])
   @@index([reportedId])
+  @@index([status])
+  @@index([createdAt])
 }
+
 
 model PasswordResetToken {
   id         String   @id @default(cuid())

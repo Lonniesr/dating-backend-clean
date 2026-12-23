@@ -941,4 +941,169 @@ router.post("/webhook", async (req: Request, res: Response) => {
   }
 });
 
+/* =========================
+   LIVE NOW MEMBERS
+========================= */
+
+router.get("/live-now", requireUser, async (req: Request, res: Response) => {
+  try {
+    res.set("Cache-Control", "no-store");
+
+    const viewerId = req.user?.id;
+
+    if (!viewerId) {
+      return res.sendStatus(401);
+    }
+
+    const viewer = await prisma.user.findUnique({
+      where: { id: viewerId },
+      select: {
+        id: true,
+        banned: true,
+        shadowBanned: true,
+        onboardingComplete: true,
+      },
+    });
+
+    if (
+      !viewer ||
+      viewer.banned ||
+      viewer.shadowBanned ||
+      !viewer.onboardingComplete
+    ) {
+      return res.sendStatus(403);
+    }
+
+    /* =========================
+       BLOCKED MEMBERS
+    ========================= */
+
+    const blocks = await prisma.block.findMany({
+      where: {
+        OR: [
+          { blockerId: viewerId },
+          { blockedId: viewerId },
+        ],
+      },
+      select: {
+        blockerId: true,
+        blockedId: true,
+      },
+    });
+
+    const blockedIds = blocks.map((block) =>
+      block.blockerId === viewerId
+        ? block.blockedId
+        : block.blockerId
+    );
+
+    /* =========================
+       ELIGIBLE LIVE MEMBERS
+    ========================= */
+
+    const members = await prisma.user.findMany({
+      where: {
+        id: {
+          notIn: [viewerId, ...blockedIds],
+        },
+
+        role: {
+          in: ["user", "ambassador"],
+        },
+
+        verified: true,
+        banned: false,
+        shadowBanned: false,
+        onboardingComplete: true,
+
+        kickIsLive: true,
+        kickUserId: { not: null },
+        kickChannelSlug: { not: null },
+
+        OR: [
+          { ghostMode: false },
+
+          {
+            ghostAccessGiven: {
+              some: { viewerId },
+            },
+          },
+
+          {
+            conversationsA: {
+              some: { userBId: viewerId },
+            },
+          },
+
+          {
+            conversationsB: {
+              some: { userAId: viewerId },
+            },
+          },
+        ],
+      },
+
+      select: {
+        id: true,
+        name: true,
+        username: true,
+        age: true,
+        verified: true,
+
+        kickChannelSlug: true,
+        kickStreamTitle: true,
+        kickStreamStartedAt: true,
+
+        photos: {
+          where: {
+            isPrivate: false,
+          },
+          orderBy: {
+            order: "asc",
+          },
+          take: 1,
+          select: {
+            url: true,
+          },
+        },
+      },
+
+      orderBy: [
+        { kickStreamStartedAt: "desc" },
+        { id: "asc" },
+      ],
+    });
+
+    const liveMembers = members
+      .filter((member) => Boolean(member.kickChannelSlug))
+      .map((member) => ({
+        id: member.id,
+        name: member.name,
+        username: member.username,
+        age: member.age,
+        verified: member.verified,
+
+        photoUrl: member.photos[0]?.url ?? null,
+
+        kickIsLive: true,
+        kickChannelSlug: member.kickChannelSlug,
+        kickStreamTitle: member.kickStreamTitle,
+        kickStreamStartedAt: member.kickStreamStartedAt,
+      }));
+
+    return res.json({
+      count: liveMembers.length,
+      members: liveMembers,
+    });
+
+  } catch (error) {
+    console.error("[Kick Live Now] Unable to load live members", error);
+
+    return res.status(500).json({
+      error: "Unable to load live members.",
+    });
+  }
+});
+
+
 export default router;

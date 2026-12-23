@@ -114,6 +114,7 @@ router.get(
             select: {
               id: true,
               username: true,
+              name: true,
             },
           },
         },
